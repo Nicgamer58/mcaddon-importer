@@ -49,7 +49,7 @@ class MainActivity : AppCompatActivity() {
         emptyView = findViewById(R.id.emptyView)
         val rv = findViewById<RecyclerView>(R.id.recycler)
         rv.layoutManager = LinearLayoutManager(this)
-        adapter = AddonAdapter(emptyList(), ::importToMinecraft, ::askDelete)
+        adapter = AddonAdapter(emptyList(), { a -> importToMinecraft(a.uri) }, ::askDelete)
         rv.adapter = adapter
 
         findViewById<View>(R.id.btnAddFolder).setOnClickListener {
