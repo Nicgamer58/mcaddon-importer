@@ -35,13 +35,15 @@ data class Addon(
     val version: String? = null,
     val kind: String? = null,
     val iconPath: String? = null,
-    val isNew: Boolean = false
+    val isNew: Boolean = false,
+    val manifests: List<PackInfoReader.Manifest> = emptyList(),
+    val installed: Boolean = false
 )
 
 class AddonAdapter(
     private val scope: CoroutineScope,
     private val onImport: (Addon) -> Unit,
-    private val onDelete: (Addon) -> Unit,
+    private val onDetails: (Addon) -> Unit,
     private val onSelectionChanged: (Int) -> Unit
 ) : ListAdapter<Addon, AddonAdapter.VH>(DIFF) {
 
@@ -81,6 +83,7 @@ class AddonAdapter(
         val name: TextView = v.findViewById(R.id.addonName)
         val info: TextView = v.findViewById(R.id.addonInfo)
         val badgeKind: TextView = v.findViewById(R.id.badgeKind)
+        val badgeInstalled: TextView = v.findViewById(R.id.badgeInstalled)
         val badge: TextView = v.findViewById(R.id.badgeNew)
         val check: CheckBox = v.findViewById(R.id.check)
         var iconJob: Job? = null
@@ -134,6 +137,11 @@ class AddonAdapter(
         h.badgeKind.backgroundTintList = ColorStateList.valueOf(MaterialColors.getColor(h.itemView, bgAttr))
         h.badgeKind.setTextColor(MaterialColors.getColor(h.itemView, fgAttr))
 
+        h.badgeInstalled.visibility = if (a.installed) View.VISIBLE else View.GONE
+        h.badgeInstalled.backgroundTintList =
+            ColorStateList.valueOf(MaterialColors.getColor(h.itemView, MaterialR.attr.colorTertiaryContainer))
+        h.badgeInstalled.setTextColor(MaterialColors.getColor(h.itemView, MaterialR.attr.colorOnTertiaryContainer))
+
         h.badge.visibility = if (a.isNew) View.VISIBLE else View.GONE
         h.badge.backgroundTintList = ColorStateList.valueOf(MaterialColors.getColor(h.itemView, MaterialR.attr.colorPrimary))
         h.badge.setTextColor(MaterialColors.getColor(h.itemView, MaterialR.attr.colorOnPrimary))
@@ -154,7 +162,7 @@ class AddonAdapter(
         h.itemView.setOnClickListener {
             if (selectionMode) toggleSelection(a) else onImport(a)
         }
-        h.itemView.setOnLongClickListener { onDelete(a); true }
+        h.itemView.setOnLongClickListener { onDetails(a); true }
     }
 
     private fun loadIcon(h: VH, path: String?, position: Int) {
