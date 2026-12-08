@@ -23,7 +23,8 @@ object PackInfoReader {
         val uuid: String?,
         val version: String?,
         val kinds: Set<String>,
-        val description: String? = null
+        val description: String? = null,
+        val versionArray: List<Int> = emptyList()
     )
 
     fun readManifests(context: Context, uri: Uri): List<Manifest> =
@@ -93,15 +94,21 @@ object PackInfoReader {
         return manifests to icons
     }
 
-    private fun parseManifest(bytes: ByteArray, prefix: String): Manifest? = try {
+    fun parseManifest(bytes: ByteArray, prefix: String = ""): Manifest? = try {
         val json = JSONObject(String(bytes, Charsets.UTF_8).removePrefix("\uFEFF"))
         val header = json.optJSONObject("header")
         val name = header?.optString("name")?.takeIf { it.isNotBlank() }
         val uuid = header?.optString("uuid")?.takeIf { it.isNotBlank() }
         val description = header?.optString("description")?.takeIf { it.isNotBlank() }
-        val version = header?.optJSONArray("version")?.let { arr ->
-            (0 until arr.length()).joinToString(".") { arr.opt(it)?.toString() ?: "0" }
+
+        val versionArr = header?.optJSONArray("version")
+        val versionArray = if (versionArr != null) {
+            (0 until versionArr.length()).map { versionArr.optInt(it, 0) }
+        } else {
+            emptyList()
         }
+        val version = versionArray.takeIf { it.isNotEmpty() }?.joinToString(".")
+
         val kinds = mutableSetOf<String>()
         json.optJSONArray("modules")?.let { mods ->
             for (i in 0 until mods.length()) {
@@ -112,7 +119,7 @@ object PackInfoReader {
                 }
             }
         }
-        Manifest(prefix, name, uuid, version, kinds, description)
+        Manifest(prefix, name, uuid, version, kinds, description, versionArray)
     } catch (_: Exception) {
         null
     }
