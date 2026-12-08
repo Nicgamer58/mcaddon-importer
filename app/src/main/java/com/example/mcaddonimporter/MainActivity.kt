@@ -8,6 +8,7 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
 import android.widget.EditText
+import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,7 +19,10 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.chip.ChipGroup
 import com.google.android.material.color.DynamicColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -31,21 +35,30 @@ import kotlinx.coroutines.withContext
 class MainActivity : AppCompatActivity() {
 
     private lateinit var adapter: AddonAdapter
-    private lateinit var emptyView: TextView
-    private lateinit var btnSelect: MaterialButton
+    private lateinit var headerNormal: View
+    private lateinit var headerSelection: View
+    private lateinit var packCount: TextView
+    private lateinit var selectionTitle: TextView
+    private lateinit var progress: LinearProgressIndicator
+    private lateinit var searchInput: EditText
+    private lateinit var btnClearSearch: View
+    private lateinit var chipGroup: ChipGroup
+    private lateinit var emptyState: View
+    private lateinit var emptyTitle: TextView
+    private lateinit var emptySubtitle: TextView
+    private lateinit var btnEmptyAddFolder: View
+    private lateinit var btnEmptyPickFile: View
+    private lateinit var bottomNormal: View
+    private lateinit var bottomSelection: View
     private lateinit var btnImportSelected: MaterialButton
-    private lateinit var btnAddFolder: View
-    private lateinit var btnPickFile: View
 
     private val prefs by lazy { getSharedPreferences("folders", MODE_PRIVATE) }
     private val ioPool = Dispatchers.IO.limitedParallelism(4)
     private var scanJob: Job? = null
     private var selectionMode = false
 
-    // Cache delle info già lette: evita di riaprire gli ZIP a ogni onResume
     private val infoCache = HashMap<String, PackInfoReader.PackInfo>()
 
-    // Coda: i pack selezionati vengono inviati a Minecraft uno alla volta
     private val importQueue = ArrayDeque<Addon>()
     private var queueTotal = 0
     private var queueSent = 0
@@ -55,7 +68,7 @@ class MainActivity : AppCompatActivity() {
     ) { uri: Uri? ->
         uri ?: return@registerForActivityResult
         val name = displayNameOf(uri) ?: "addon.mcaddon"
-        importAddons(listOf(Addon(name, uri, 0L, 0L)))
+        startImport(listOf(Addon(name, uri, 0L, 0L)))
     }
 
     private val pickFolder = registerForActivityResult(
@@ -68,7 +81,6 @@ class MainActivity : AppCompatActivity() {
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
         } catch (_: SecurityException) {
-            // Alcuni provider concedono solo lettura: la scansione funziona comunque
             try {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (_: SecurityException) { }
@@ -79,7 +91,38 @@ class MainActivity : AppCompatActivity() {
         refresh()
     }
 
-    // Quando l'utente torna da Minecraft, invia il pack successivo della coda
+    private val pickMcFolder = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        uri ?: return@registerForActivityResult
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) { }
+        }
+        lifecycleScope.launch {
+            val valid = withContext(Dispatchers.IO) {
+                try {
+                    val tree = DocumentFile.fromTreeUri(this@MainActivity, uri)
+                    tree != null && tree.exists() && looksLikeMojang(tree)
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (valid) {
+                prefs.edit().putString("mc_folder", uri.toString()).apply()
+                toast("Cartella di Minecraft configurata ✓")
+            } else {
+                toast("Seleziona la cartella com.mojang (contiene behavior_packs e resource_packs)", long = true)
+            }
+        }
+    }
+
     private val importLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { importNextInQueue() }
@@ -89,36 +132,64 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        emptyView = findViewById(R.id.emptyView)
+        headerNormal = findViewById(R.id.headerNormal)
+        headerSelection = findViewById(R.id.headerSelection)
+        packCount = findViewById(R.id.packCount)
+        selectionTitle = findViewById(R.id.selectionTitle)
+        progress = findViewById(R.id.progress)
+        searchInput = findViewById(R.id.searchInput)
+        btnClearSearch = findViewById(R.id.btnClearSearch)
+        chipGroup = findViewById(R.id.chipGroup)
+        emptyState = findViewById(R.id.emptyState)
+        emptyTitle = findViewById(R.id.emptyTitle)
+        emptySubtitle = findViewById(R.id.emptySubtitle)
+        btnEmptyAddFolder = findViewById(R.id.btnEmptyAddFolder)
+        btnEmptyPickFile = findViewById(R.id.btnEmptyPickFile)
+        bottomNormal = findViewById(R.id.bottomNormal)
+        bottomSelection = findViewById(R.id.bottomSelection)
+        btnImportSelected = findViewById(R.id.btnImportSelected)
+
         val rv = findViewById<RecyclerView>(R.id.recycler)
         rv.layoutManager = LinearLayoutManager(this)
-
         adapter = AddonAdapter(
             scope = lifecycleScope,
-            onImport = { a -> importAddons(listOf(a)) },
+            onImport = { a -> startImport(listOf(a)) },
             onDelete = ::askDelete,
-            onSelectionChanged = { n -> btnImportSelected.text = "Importa selezionati ($n)" }
+            onSelectionChanged = { n -> updateSelectionUi(n) }
         )
         rv.adapter = adapter
 
-        btnAddFolder = findViewById(R.id.btnAddFolder)
-        btnPickFile = findViewById(R.id.btnPickFile)
-        btnSelect = findViewById(R.id.btnSelect)
-        btnImportSelected = findViewById(R.id.btnImportSelected)
-        btnImportSelected.visibility = View.GONE
-
-        btnAddFolder.setOnClickListener { pickFolder.launch(null) }
-        btnPickFile.setOnClickListener { pickFile.launch("*/*") }
-        btnSelect.setOnClickListener { setSelectionMode(!selectionMode) }
+        findViewById<View>(R.id.btnRefresh).setOnClickListener { refresh() }
+        findViewById<View>(R.id.btnMore).setOnClickListener { showOverflowMenu(it) }
+        findViewById<View>(R.id.btnCloseSelection).setOnClickListener { setSelectionMode(false) }
+        findViewById<View>(R.id.btnCancelSelection).setOnClickListener { setSelectionMode(false) }
+        findViewById<View>(R.id.btnSelectAll).setOnClickListener { adapter.toggleSelectAllShown() }
+        findViewById<View>(R.id.btnAddFolder).setOnClickListener { pickFolder.launch(null) }
+        findViewById<View>(R.id.btnPickFile).setOnClickListener { pickFile.launch("*/*") }
+        findViewById<View>(R.id.btnSelect).setOnClickListener { setSelectionMode(true) }
+        btnEmptyAddFolder.setOnClickListener { pickFolder.launch(null) }
+        btnEmptyPickFile.setOnClickListener { pickFile.launch("*/*") }
         btnImportSelected.setOnClickListener { importSelected() }
+        btnClearSearch.setOnClickListener { searchInput.setText("") }
 
-        val search = findViewById<EditText>(R.id.searchInput)
-        search.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
-                adapter.filter(s?.toString() ?: "")
+        chipGroup.setOnCheckedStateChangeListener { _, ids ->
+            adapter.kindFilter = when (ids.firstOrNull()) {
+                R.id.chipBP -> AddonAdapter.KindFilter.BP
+                R.id.chipRP -> AddonAdapter.KindFilter.RP
+                R.id.chipNew -> AddonAdapter.KindFilter.NEW
+                else -> AddonAdapter.KindFilter.ALL
             }
-            override fun afterTextChanged(s: Editable?) {}
+            updateEmptyState()
+        }
+
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                adapter.filter(s?.toString() ?: "")
+                btnClearSearch.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+                updateEmptyState()
+            }
         })
 
         lifecycleScope.launch(Dispatchers.IO) { MinecraftImporter.cleanupCache(this@MainActivity) }
@@ -127,7 +198,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Durante l'import multiplo la coda gestisce già il flusso: niente rescansione
         if (importQueue.isEmpty()) refresh()
     }
 
@@ -137,12 +207,11 @@ class MainActivity : AppCompatActivity() {
         handleIncomingIntent(intent)
     }
 
-    // Gestione dei file .mcaddon/.mcpack aperti da file manager ("Apri con...")
     private fun handleIncomingIntent(i: Intent?) {
         if (i?.action != Intent.ACTION_VIEW) return
         val uri = i.data ?: return
         val name = displayNameOf(uri) ?: "addon.mcaddon"
-        importAddons(listOf(Addon(name, uri, 0L, 0L)))
+        startImport(listOf(Addon(name, uri, 0L, 0L)))
     }
 
     private fun displayNameOf(uri: Uri): String? = try {
@@ -157,8 +226,17 @@ class MainActivity : AppCompatActivity() {
     private fun setSelectionMode(on: Boolean) {
         selectionMode = on
         adapter.selectionMode = on
-        btnImportSelected.visibility = if (on) View.VISIBLE else View.GONE
-        btnSelect.text = if (on) "Annulla" else "Seleziona"
+        headerNormal.visibility = if (on) View.GONE else View.VISIBLE
+        headerSelection.visibility = if (on) View.VISIBLE else View.GONE
+        bottomNormal.visibility = if (on) View.GONE else View.VISIBLE
+        bottomSelection.visibility = if (on) View.VISIBLE else View.GONE
+        if (on) updateSelectionUi(adapter.selected.size)
+    }
+
+    private fun updateSelectionUi(n: Int) {
+        selectionTitle.text = "$n selezionati"
+        btnImportSelected.text = if (n == 1) "Importa 1 pack" else "Importa $n pack"
+        btnImportSelected.isEnabled = n > 0
     }
 
     private fun importSelected() {
@@ -168,10 +246,79 @@ class MainActivity : AppCompatActivity() {
             return
         }
         setSelectionMode(false)
-        importAddons(addons)
+        startImport(addons)
     }
 
-    private fun importAddons(addons: List<Addon>) {
+    private fun startImport(addons: List<Addon>) {
+        if (addons.isEmpty()) {
+            toast("Nessun addon selezionato")
+            return
+        }
+        if (prefs.getString("mc_folder", null) == null) {
+            queueImport(addons)
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Come vuoi importare?")
+            .setMessage("${addons.size} pack · la cartella di Minecraft è configurata")
+            .setItems(arrayOf("Invia a Minecraft", "Installa direttamente (veloce)")) { _, which ->
+                if (which == 0) queueImport(addons) else directInstall(addons)
+            }
+            .setNegativeButton("Annulla", null)
+            .show()
+    }
+
+    private fun directInstall(addons: List<Addon>) {
+        val mcUri = prefs.getString("mc_folder", null)?.let { Uri.parse(it) }
+        if (mcUri == null) {
+            queueImport(addons)
+            return
+        }
+        val worlds = addons.filter { it.name.endsWith(".mcworld", true) }
+        val packs = addons.filter { !it.name.endsWith(".mcworld", true) }
+        if (packs.isEmpty()) {
+            queueImport(addons)
+            return
+        }
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Installazione diretta")
+            .setMessage("Preparazione…")
+            .setCancelable(false)
+            .show()
+
+        lifecycleScope.launch {
+            var ok = 0
+            val errors = mutableListOf<String>()
+            try {
+                packs.forEachIndexed { i, a ->
+                    dialog.setMessage("${i + 1}/${packs.size} · ${a.packName ?: a.name}")
+                    val res = DirectInstaller.install(this@MainActivity, a.uri, a.name, mcUri) { msg ->
+                        dialog.setMessage(msg)
+                    }
+                    if (res.success) ok++ else errors.add("${a.name}: ${res.message}")
+                }
+            } finally {
+                if (!isFinishing && !isDestroyed) dialog.dismiss()
+            }
+            if (errors.isEmpty()) {
+                toast("Installati $ok pack ✓", long = true)
+            } else {
+                MaterialAlertDialogBuilder(this@MainActivity)
+                    .setTitle("Installati $ok/${packs.size} pack")
+                    .setMessage(errors.joinToString("\n"))
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+            refresh()
+            if (worlds.isNotEmpty()) {
+                toast("Apro i mondi in Minecraft…")
+                queueImport(worlds)
+            }
+        }
+    }
+
+    private fun queueImport(addons: List<Addon>) {
         if (addons.isEmpty()) {
             toast("Nessun addon selezionato")
             return
@@ -233,7 +380,7 @@ class MainActivity : AppCompatActivity() {
     private fun refresh() {
         scanJob?.cancel()
         scanJob = lifecycleScope.launch {
-            // Scansione SAF su thread IO: niente più lag sul main thread
+            progress.visibility = View.VISIBLE
             val marked = withContext(Dispatchers.IO) {
                 val uris = prefs.getStringSet("uris", emptySet()) ?: emptySet()
                 val found = mutableListOf<Addon>()
@@ -241,8 +388,6 @@ class MainActivity : AppCompatActivity() {
                     val tree = DocumentFile.fromTreeUri(this@MainActivity, Uri.parse(u)) ?: continue
                     collect(tree, 0, found)
                 }
-                found.sortByDescending { it.date }
-
                 val firstScan = !prefs.getBoolean("scanned_once", false)
                 val prevKnown = prefs.getStringSet("known", emptySet()) ?: emptySet()
                 val newKnown = prevKnown.toMutableSet()
@@ -258,12 +403,13 @@ class MainActivity : AppCompatActivity() {
                     .apply()
                 result
             }
-            adapter.update(marked)
-            emptyView.visibility = if (marked.isEmpty()) View.VISIBLE else View.GONE
+            val sorted = sortList(marked)
+            adapter.update(sorted)
+            packCount.text = "${sorted.size} pack · ${sorted.count { it.isNew }} nuovi"
+            updateEmptyState()
 
-            // Arricchimento in parallelo (max 4 stream contemporanei), con cache
             val enriched = withContext(ioPool) {
-                marked.map { a ->
+                sorted.map { a ->
                     async {
                         val key = "${a.name}|${a.size}|${a.date}"
                         val info = infoCache[key] ?: try {
@@ -281,7 +427,29 @@ class MainActivity : AppCompatActivity() {
                     }
                 }.awaitAll()
             }
-            adapter.update(enriched)
+            adapter.update(sortList(enriched))
+            updateEmptyState()
+            progress.visibility = View.GONE
+        }
+    }
+
+    private fun sortList(list: List<Addon>): List<Addon> =
+        when (prefs.getString("sort", "date")) {
+            "name" -> list.sortedBy { (it.packName ?: it.name).lowercase() }
+            "size" -> list.sortedByDescending { it.size }
+            else -> list.sortedByDescending { it.date }
+        }
+
+    private fun updateEmptyState() {
+        val empty = adapter.shownCount == 0
+        emptyState.visibility = if (empty) View.VISIBLE else View.GONE
+        if (empty) {
+            val filtering = adapter.filtersActive
+            emptyTitle.text = if (filtering) "Nessun risultato" else "Nessun pack trovato"
+            emptySubtitle.text = if (filtering) "Prova a cambiare filtri o ricerca"
+            else "Aggiungi la cartella Download per trovare i tuoi .mcaddon"
+            btnEmptyAddFolder.visibility = if (filtering) View.GONE else View.VISIBLE
+            btnEmptyPickFile.visibility = if (filtering) View.GONE else View.VISIBLE
         }
     }
 
@@ -300,6 +468,47 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun showOverflowMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menuInflater.inflate(R.menu.menu_main, popup.menu)
+        val sortItem = when (prefs.getString("sort", "date")) {
+            "name" -> R.id.sortName
+            "size" -> R.id.sortSize
+            else -> R.id.sortDate
+        }
+        popup.menu.findItem(sortItem).isChecked = true
+        popup.menu.findItem(R.id.actionMcFolder).title =
+            if (prefs.contains("mc_folder")) "Cambia cartella di Minecraft…" else "Cartella di Minecraft…"
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                R.id.sortDate, R.id.sortName, R.id.sortSize -> {
+                    val mode = when (item.itemId) {
+                        R.id.sortName -> "name"
+                        R.id.sortSize -> "size"
+                        else -> "date"
+                    }
+                    prefs.edit().putString("sort", mode).apply()
+                    refresh()
+                    true
+                }
+                R.id.actionMcFolder -> {
+                    pickMcFolder.launch(null)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun looksLikeMojang(tree: DocumentFile): Boolean {
+        if (tree.name.equals("com.mojang", true)) return true
+        val names = tree.listFiles().mapNotNull { it.name }
+        return names.contains("behavior_packs") ||
+                names.contains("resource_packs") ||
+                names.contains("minecraftWorlds")
     }
 
     private fun askDelete(a: Addon) {
