@@ -1,5 +1,8 @@
 package com.example.mcaddonimporter
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -14,10 +17,12 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.color.DynamicColors
@@ -30,6 +35,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainActivity : AppCompatActivity() {
@@ -75,16 +82,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         uri ?: return@registerForActivityResult
-        try {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
-        } catch (_: SecurityException) {
-            try {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: SecurityException) { }
-        }
+        takePersistable(uri)
         val set = prefs.getStringSet("uris", mutableSetOf())!!.toMutableSet()
         set.add(uri.toString())
         prefs.edit().putStringSet("uris", set).apply()
@@ -95,16 +93,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         uri ?: return@registerForActivityResult
-        try {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
-        } catch (_: SecurityException) {
-            try {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: SecurityException) { }
-        }
+        takePersistable(uri)
         lifecycleScope.launch {
             val valid = withContext(Dispatchers.IO) {
                 try {
@@ -117,6 +106,7 @@ class MainActivity : AppCompatActivity() {
             if (valid) {
                 prefs.edit().putString("mc_folder", uri.toString()).apply()
                 toast("Cartella di Minecraft configurata ✓")
+                refresh()
             } else {
                 toast("Seleziona la cartella com.mojang (contiene behavior_packs e resource_packs)", long = true)
             }
@@ -154,7 +144,7 @@ class MainActivity : AppCompatActivity() {
         adapter = AddonAdapter(
             scope = lifecycleScope,
             onImport = { a -> startImport(listOf(a)) },
-            onDelete = ::askDelete,
+            onDetails = ::showDetails,
             onSelectionChanged = { n -> updateSelectionUi(n) }
         )
         rv.adapter = adapter
@@ -192,7 +182,13 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        lifecycleScope.launch(Dispatchers.IO) { MinecraftImporter.cleanupCache(this@MainActivity) }
+        lifecycleScope.launch(Dispatchers.IO) {
+            MinecraftImporter.cleanupCache(this@MainActivity)
+            val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+            File(cacheDir, "share").listFiles()?.forEach {
+                if (it.lastModified() < cutoff) it.delete()
+            }
+        }
         handleIncomingIntent(intent)
     }
 
@@ -221,6 +217,33 @@ class MainActivity : AppCompatActivity() {
         }
     } catch (_: Exception) {
         null
+    }
+
+    private fun takePersistable(uri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) { }
+        }
+    }
+
+    private fun releasePersistable(uriString: String) {
+        val uri = Uri.parse(uriString)
+        try {
+            contentResolver.releasePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {
+            try {
+                contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) { }
+        }
     }
 
     private fun setSelectionMode(on: Boolean) {
@@ -408,6 +431,13 @@ class MainActivity : AppCompatActivity() {
             packCount.text = "${sorted.size} pack · ${sorted.count { it.isNew }} nuovi"
             updateEmptyState()
 
+            val mcUri = prefs.getString("mc_folder", null)?.let { Uri.parse(it) }
+            val installedIds = if (mcUri != null) {
+                withContext(Dispatchers.IO) { loadInstalledUuids(mcUri) }
+            } else {
+                emptySet<String>()
+            }
+
             val enriched = withContext(ioPool) {
                 sorted.map { a ->
                     async {
@@ -418,18 +448,41 @@ class MainActivity : AppCompatActivity() {
                         } catch (_: Exception) {
                             null
                         }
-                        if (info == null) a else a.copy(
-                            packName = info.name,
-                            version = info.version,
-                            kind = info.kind,
-                            iconPath = info.iconPath
-                        )
+                        if (info == null) {
+                            a
+                        } else {
+                            val installed = info.manifests.isNotEmpty() &&
+                                    info.manifests.all { m -> m.uuid?.let { installedIds.contains(it) } == true }
+                            a.copy(
+                                packName = info.name,
+                                version = info.version,
+                                kind = info.kind,
+                                iconPath = info.iconPath,
+                                manifests = info.manifests,
+                                installed = installed
+                            )
+                        }
                     }
                 }.awaitAll()
             }
             adapter.update(sortList(enriched))
             updateEmptyState()
             progress.visibility = View.GONE
+        }
+    }
+
+    private fun loadInstalledUuids(mojangUri: Uri): Set<String> {
+        return try {
+            val tree = DocumentFile.fromTreeUri(this, mojangUri) ?: return emptySet()
+            val ids = mutableSetOf<String>()
+            for (folder in listOf("behavior_packs", "resource_packs", "skin_packs")) {
+                tree.findFile(folder)?.listFiles()?.forEach {
+                    if (it.isDirectory) it.name?.let(ids::add)
+                }
+            }
+            ids
+        } catch (_: Exception) {
+            emptySet()
         }
     }
 
@@ -481,6 +534,7 @@ class MainActivity : AppCompatActivity() {
         popup.menu.findItem(sortItem).isChecked = true
         popup.menu.findItem(R.id.actionMcFolder).title =
             if (prefs.contains("mc_folder")) "Cambia cartella di Minecraft…" else "Cartella di Minecraft…"
+        popup.menu.findItem(R.id.actionRemoveMcFolder).isVisible = prefs.contains("mc_folder")
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.sortDate, R.id.sortName, R.id.sortSize -> {
@@ -493,8 +547,16 @@ class MainActivity : AppCompatActivity() {
                     refresh()
                     true
                 }
+                R.id.actionManageFolders -> {
+                    showManageFoldersDialog()
+                    true
+                }
                 R.id.actionMcFolder -> {
                     pickMcFolder.launch(null)
+                    true
+                }
+                R.id.actionRemoveMcFolder -> {
+                    removeMcFolder()
                     true
                 }
                 else -> false
@@ -503,12 +565,177 @@ class MainActivity : AppCompatActivity() {
         popup.show()
     }
 
+    private fun showManageFoldersDialog() {
+        lifecycleScope.launch {
+            val folders = withContext(Dispatchers.IO) {
+                val uris = prefs.getStringSet("uris", emptySet()) ?: emptySet()
+                uris.mapNotNull { u ->
+                    val uri = Uri.parse(u)
+                    val name = try {
+                        DocumentFile.fromTreeUri(this@MainActivity, uri)?.name
+                    } catch (_: Exception) {
+                        null
+                    } ?: uri.lastPathSegment ?: u
+                    u to name
+                }
+            }
+            if (folders.isEmpty()) {
+                toast("Nessuna cartella scansionata")
+                return@launch
+            }
+            MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle("Cartelle scansionate")
+                .setMessage("Tocca una cartella per rimuoverla dalla scansione.")
+                .setItems(folders.map { it.second }.toTypedArray()) { _, which ->
+                    confirmRemoveFolder(folders[which].first, folders[which].second)
+                }
+                .setNegativeButton("Chiudi", null)
+                .show()
+        }
+    }
+
+    private fun confirmRemoveFolder(uriString: String, name: String) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Rimuovere $name?")
+            .setMessage("I file non verranno eliminati; la cartella non sarà più scansionata.")
+            .setPositiveButton("Rimuovi") { _, _ ->
+                val set = prefs.getStringSet("uris", emptySet())!!.toMutableSet()
+                set.remove(uriString)
+                prefs.edit().putStringSet("uris", set).apply()
+                releasePersistable(uriString)
+                refresh()
+            }
+            .setNegativeButton("Annulla", null)
+            .show()
+    }
+
+    private fun removeMcFolder() {
+        val uriString = prefs.getString("mc_folder", null)
+        prefs.edit().remove("mc_folder").apply()
+        if (uriString != null) releasePersistable(uriString)
+        toast("Cartella di Minecraft rimossa")
+        refresh()
+    }
+
     private fun looksLikeMojang(tree: DocumentFile): Boolean {
         if (tree.name.equals("com.mojang", true)) return true
         val names = tree.listFiles().mapNotNull { it.name }
         return names.contains("behavior_packs") ||
                 names.contains("resource_packs") ||
                 names.contains("minecraftWorlds")
+    }
+
+    private fun showDetails(a: Addon) {
+        val dialog = BottomSheetDialog(this)
+        val view = layoutInflater.inflate(R.layout.dialog_addon_details, null)
+
+        val name = view.findViewById<TextView>(R.id.detailName)
+        val info = view.findViewById<TextView>(R.id.detailInfo)
+        val status = view.findViewById<TextView>(R.id.detailStatus)
+        val description = view.findViewById<TextView>(R.id.detailDescription)
+        val uuidView = view.findViewById<TextView>(R.id.detailUuid)
+        val btnImport = view.findViewById<MaterialButton>(R.id.btnDetailImport)
+        val btnShare = view.findViewById<MaterialButton>(R.id.btnDetailShare)
+        val btnCopyUuid = view.findViewById<MaterialButton>(R.id.btnDetailCopyUuid)
+        val btnDelete = view.findViewById<MaterialButton>(R.id.btnDetailDelete)
+
+        name.text = a.packName ?: a.name
+
+        val parts = mutableListOf<String>()
+        a.version?.let { parts.add("v$it") }
+        a.kind?.let { parts.add(it) }
+        parts.add(String.format(java.util.Locale.getDefault(), "%.2f MB", a.size / (1024.0 * 1024.0)))
+        if (a.date > 0) {
+            parts.add(android.text.format.DateFormat.format("d MMM yyyy", a.date).toString())
+        }
+        info.text = parts.joinToString("  ·  ")
+
+        val mcConfigured = prefs.getString("mc_folder", null) != null
+        status.text = when {
+            a.manifests.isEmpty() -> "Nessun manifest letto"
+            !mcConfigured -> "Cartella di Minecraft non configurata"
+            a.installed -> "Installato in Minecraft"
+            else -> "Non installato in Minecraft"
+        }
+
+        val desc = a.manifests.firstNotNullOfOrNull { it.description }
+        if (desc == null || desc.isBlank()) {
+            description.visibility = View.GONE
+        } else {
+            description.visibility = View.VISIBLE
+            description.text = desc
+        }
+
+        val uuids = a.manifests.mapNotNull { it.uuid }.distinct()
+        if (uuids.isEmpty()) {
+            uuidView.visibility = View.GONE
+            btnCopyUuid.isEnabled = false
+        } else {
+            uuidView.visibility = View.VISIBLE
+            uuidView.text = uuids.joinToString("\n")
+            btnCopyUuid.isEnabled = true
+        }
+
+        btnImport.setOnClickListener {
+            dialog.dismiss()
+            startImport(listOf(a))
+        }
+        btnShare.setOnClickListener { shareAddon(a) }
+        btnCopyUuid.setOnClickListener {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("UUID", uuids.joinToString("\n")))
+            toast("UUID copiato")
+        }
+        btnDelete.setOnClickListener {
+            dialog.dismiss()
+            askDelete(a)
+        }
+
+        dialog.setContentView(view)
+        dialog.show()
+    }
+
+    private fun shareAddon(a: Addon) {
+        lifecycleScope.launch {
+            val chooser = withContext(Dispatchers.IO) {
+                try {
+                    val dir = File(cacheDir, "share").apply { mkdirs() }
+                    val ext = when {
+                        a.name.endsWith(".mcpack", true) -> ".mcpack"
+                        a.name.endsWith(".mcworld", true) -> ".mcworld"
+                        a.name.endsWith(".mctemplate", true) -> ".mctemplate"
+                        else -> ".mcaddon"
+                    }
+                    val safe = (a.packName ?: a.name)
+                        .substringBeforeLast('.')
+                        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        .take(50)
+                        .ifBlank { "addon" }
+                    val file = File(dir, "${UUID.randomUUID()}_$safe$ext")
+                    contentResolver.openInputStream(a.uri)?.use { input ->
+                        file.outputStream().use { input.copyTo(it) }
+                    } ?: return@withContext null
+
+                    val contentUri = FileProvider.getUriForFile(
+                        this@MainActivity,
+                        "$packageName.fileprovider",
+                        file
+                    )
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/octet-stream"
+                        putExtra(Intent.EXTRA_STREAM, contentUri)
+                        putExtra(Intent.EXTRA_SUBJECT, a.packName ?: a.name)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        clipData = ClipData.newRawUri("pack", contentUri)
+                    }
+                    Intent.createChooser(intent, "Condividi pack")
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (chooser != null) startActivity(chooser)
+            else toast("Impossibile condividere il file", long = true)
+        }
     }
 
     private fun askDelete(a: Addon) {
