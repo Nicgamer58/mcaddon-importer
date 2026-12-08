@@ -1,5 +1,6 @@
 package com.example.mcaddonimporter
 
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -20,7 +21,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import com.google.android.material.R as MaterialR
 
 data class Addon(
     val name: String,
@@ -41,11 +45,25 @@ class AddonAdapter(
     private val onSelectionChanged: (Int) -> Unit
 ) : ListAdapter<Addon, AddonAdapter.VH>(DIFF) {
 
+    enum class KindFilter { ALL, BP, RP, NEW }
+
     private var all: List<Addon> = emptyList()
     private var query: String = ""
     private val iconCache = LruCache<String, Bitmap>(64)
 
     val selected = mutableSetOf<Uri>()
+
+    var shownCount = 0
+        private set
+
+    val filtersActive: Boolean
+        get() = query.isNotBlank() || kindFilter != KindFilter.ALL
+
+    var kindFilter = KindFilter.ALL
+        set(value) {
+            field = value
+            applyFilter()
+        }
 
     var selectionMode = false
         set(value) {
@@ -62,12 +80,12 @@ class AddonAdapter(
         val icon: ImageView = v.findViewById(R.id.addonIcon)
         val name: TextView = v.findViewById(R.id.addonName)
         val info: TextView = v.findViewById(R.id.addonInfo)
+        val badgeKind: TextView = v.findViewById(R.id.badgeKind)
         val badge: TextView = v.findViewById(R.id.badgeNew)
         val check: CheckBox = v.findViewById(R.id.check)
         var iconJob: Job? = null
 
         init {
-            // Il tap sulla checkbox deve passare alla card, altrimenti si desincronizza
             check.isClickable = false
             check.isFocusable = false
         }
@@ -87,22 +105,51 @@ class AddonAdapter(
 
         val parts = mutableListOf<String>()
         a.version?.let { parts.add("v$it") }
-        a.kind?.let { parts.add(it) }
         parts.add(String.format(Locale.getDefault(), "%.2f MB", a.size / (1024.0 * 1024.0)))
-        h.info.text = parts.joinToString("  •  ")
+        if (a.date > 0) parts.add(DATE_FMT.format(Date(a.date)))
+        h.info.text = parts.joinToString("  ·  ")
+
+        val kindLabel = a.kind ?: if (a.name.endsWith(".mcworld", true)) "MONDO" else "PACK"
+        h.badgeKind.text = kindLabel
+        val bgAttr: Int
+        val fgAttr: Int
+        when {
+            kindLabel.contains("BP") && kindLabel.contains("RP") -> {
+                bgAttr = MaterialR.attr.colorSecondaryContainer
+                fgAttr = MaterialR.attr.colorOnSecondaryContainer
+            }
+            kindLabel.contains("BP") -> {
+                bgAttr = MaterialR.attr.colorPrimaryContainer
+                fgAttr = MaterialR.attr.colorOnPrimaryContainer
+            }
+            kindLabel.contains("RP") -> {
+                bgAttr = MaterialR.attr.colorTertiaryContainer
+                fgAttr = MaterialR.attr.colorOnTertiaryContainer
+            }
+            else -> {
+                bgAttr = MaterialR.attr.colorSurfaceVariant
+                fgAttr = MaterialR.attr.colorOnSurfaceVariant
+            }
+        }
+        h.badgeKind.backgroundTintList = ColorStateList.valueOf(MaterialColors.getColor(h.itemView, bgAttr))
+        h.badgeKind.setTextColor(MaterialColors.getColor(h.itemView, fgAttr))
 
         h.badge.visibility = if (a.isNew) View.VISIBLE else View.GONE
+        h.badge.backgroundTintList = ColorStateList.valueOf(MaterialColors.getColor(h.itemView, MaterialR.attr.colorPrimary))
+        h.badge.setTextColor(MaterialColors.getColor(h.itemView, MaterialR.attr.colorOnPrimary))
+
         h.check.visibility = if (selectionMode) View.VISIBLE else View.GONE
         h.check.isChecked = isSel
 
         loadIcon(h, a.iconPath, position)
 
         val card = h.itemView as MaterialCardView
+        val density = h.itemView.resources.displayMetrics.density
+        card.strokeWidth = ((if (isSel) 3 else 1) * density).toInt()
         card.strokeColor = MaterialColors.getColor(
-            h.itemView, com.google.android.material.R.attr.colorPrimary
+            h.itemView,
+            if (isSel) MaterialR.attr.colorPrimary else MaterialR.attr.colorOutlineVariant
         )
-        card.strokeWidth = if (isSel)
-            (3 * h.itemView.resources.displayMetrics.density).toInt() else 0
 
         h.itemView.setOnClickListener {
             if (selectionMode) toggleSelection(a) else onImport(a)
@@ -127,7 +174,6 @@ class AddonAdapter(
                 runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
                     ?.also { iconCache.put(path, it) }
             }
-            // Aggiorna solo se la riga non è stata riciclata nel frattempo
             if (bmp != null && h.bindingAdapterPosition == position) {
                 h.icon.setImageBitmap(bmp)
             }
@@ -145,11 +191,19 @@ class AddonAdapter(
     }
 
     private fun applyFilter() {
-        val shown = if (query.isBlank()) all
-        else all.filter {
-            it.name.contains(query, true) ||
-                    it.packName?.contains(query, true) == true
+        val shown = all.filter { a ->
+            val okKind = when (kindFilter) {
+                KindFilter.ALL -> true
+                KindFilter.BP -> a.kind?.contains("BP") == true
+                KindFilter.RP -> a.kind?.contains("RP") == true
+                KindFilter.NEW -> a.isNew
+            }
+            val okQuery = query.isBlank() ||
+                    a.name.contains(query, true) ||
+                    a.packName?.contains(query, true) == true
+            okKind && okQuery
         }
+        shownCount = shown.size
         submitList(shown)
     }
 
@@ -162,7 +216,20 @@ class AddonAdapter(
         if (idx >= 0) notifyItemChanged(idx)
     }
 
+    fun toggleSelectAllShown() {
+        val shownUris = currentList.map { it.uri }
+        if (shownUris.isNotEmpty() && selected.containsAll(shownUris)) {
+            selected.removeAll(shownUris.toSet())
+        } else {
+            selected.addAll(shownUris)
+        }
+        onSelectionChanged(selected.size)
+        notifyDataSetChanged()
+    }
+
     companion object {
+        private val DATE_FMT = SimpleDateFormat("d MMM", Locale.getDefault())
+
         private val DIFF = object : DiffUtil.ItemCallback<Addon>() {
             override fun areItemsTheSame(a: Addon, b: Addon) = a.uri == b.uri
             override fun areContentsTheSame(a: Addon, b: Addon) = a == b
