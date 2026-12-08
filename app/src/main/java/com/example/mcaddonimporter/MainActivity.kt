@@ -1,9 +1,9 @@
 package com.example.mcaddonimporter
 
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
@@ -13,17 +13,21 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.DynamicColors
-import org.json.JSONObject
-import java.io.File
-import java.util.concurrent.Executors
-import java.util.zip.ZipInputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MainActivity : AppCompatActivity() {
 
     private lateinit var adapter: AddonAdapter
@@ -32,29 +36,53 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnImportSelected: MaterialButton
     private lateinit var btnAddFolder: View
     private lateinit var btnPickFile: View
+
     private val prefs by lazy { getSharedPreferences("folders", MODE_PRIVATE) }
-    private val executor = Executors.newSingleThreadExecutor()
+    private val ioPool = Dispatchers.IO.limitedParallelism(4)
+    private var scanJob: Job? = null
     private var selectionMode = false
+
+    // Cache delle info già lette: evita di riaprire gli ZIP a ogni onResume
+    private val infoCache = HashMap<String, PackInfoReader.PackInfo>()
+
+    // Coda: i pack selezionati vengono inviati a Minecraft uno alla volta
+    private val importQueue = ArrayDeque<Addon>()
+    private var queueTotal = 0
+    private var queueSent = 0
 
     private val pickFile = registerForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        uri?.let { importToMinecraft(it) }
+        uri ?: return@registerForActivityResult
+        val name = displayNameOf(uri) ?: "addon.mcaddon"
+        importAddons(listOf(Addon(name, uri, 0L, 0L)))
     }
 
     private val pickFolder = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         uri ?: return@registerForActivityResult
-        contentResolver.takePersistableUriPermission(
-            uri,
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        )
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {
+            // Alcuni provider concedono solo lettura: la scansione funziona comunque
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) { }
+        }
         val set = prefs.getStringSet("uris", mutableSetOf())!!.toMutableSet()
         set.add(uri.toString())
         prefs.edit().putStringSet("uris", set).apply()
         refresh()
     }
+
+    // Quando l'utente torna da Minecraft, invia il pack successivo della coda
+    private val importLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { importNextInQueue() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         DynamicColors.applyToActivityIfAvailable(this)
@@ -66,11 +94,10 @@ class MainActivity : AppCompatActivity() {
         rv.layoutManager = LinearLayoutManager(this)
 
         adapter = AddonAdapter(
-            onImport = { a -> importToMinecraft(a.uri) },
+            scope = lifecycleScope,
+            onImport = { a -> importAddons(listOf(a)) },
             onDelete = ::askDelete,
-            onSelectionChanged = { n ->
-                btnImportSelected.text = "Importa selezionati ($n)"
-            }
+            onSelectionChanged = { n -> btnImportSelected.text = "Importa selezionati ($n)" }
         )
         rv.adapter = adapter
 
@@ -93,16 +120,38 @@ class MainActivity : AppCompatActivity() {
             }
             override fun afterTextChanged(s: Editable?) {}
         })
+
+        lifecycleScope.launch(Dispatchers.IO) { MinecraftImporter.cleanupCache(this@MainActivity) }
+        handleIncomingIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
-        refresh()
+        // Durante l'import multiplo la coda gestisce già il flusso: niente rescansione
+        if (importQueue.isEmpty()) refresh()
     }
 
-    override fun onDestroy() {
-        executor.shutdown()
-        super.onDestroy()
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    // Gestione dei file .mcaddon/.mcpack aperti da file manager ("Apri con...")
+    private fun handleIncomingIntent(i: Intent?) {
+        if (i?.action != Intent.ACTION_VIEW) return
+        val uri = i.data ?: return
+        val name = displayNameOf(uri) ?: "addon.mcaddon"
+        importAddons(listOf(Addon(name, uri, 0L, 0L)))
+    }
+
+    private fun displayNameOf(uri: Uri): String? = try {
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+        }
+    } catch (_: Exception) {
+        null
     }
 
     private fun setSelectionMode(on: Boolean) {
@@ -113,44 +162,127 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun importSelected() {
-        val uris = adapter.selected.toList()
-        if (uris.isEmpty()) {
-            Toast.makeText(this, "Nessun addon selezionato", Toast.LENGTH_SHORT).show()
+        val addons = adapter.selectedAddons()
+        if (addons.isEmpty()) {
+            toast("Nessun addon selezionato")
             return
         }
-        var sent = 0
-        for (u in uris) {
-            try { importToMinecraft(u); sent++ } catch (_: Exception) {}
-        }
         setSelectionMode(false)
-        Toast.makeText(this, "Inviati $sent/${uris.size} pack a Minecraft", Toast.LENGTH_LONG).show()
+        importAddons(addons)
+    }
+
+    private fun importAddons(addons: List<Addon>) {
+        if (addons.isEmpty()) {
+            toast("Nessun addon selezionato")
+            return
+        }
+        importQueue.clear()
+        importQueue.addAll(addons)
+        queueTotal = addons.size
+        queueSent = 0
+        importNextInQueue()
+    }
+
+    private fun importNextInQueue() {
+        val a = importQueue.removeFirstOrNull()
+        if (a == null) {
+            if (queueTotal > 1) {
+                toast("Importazione completata: $queueSent/$queueTotal pack inviati", long = true)
+                refresh()
+            }
+            queueTotal = 0
+            queueSent = 0
+            return
+        }
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                MinecraftImporter.prepare(this@MainActivity, a.uri, a.name)
+            }
+            when (result) {
+                is MinecraftImporter.PrepareResult.Ready -> {
+                    queueSent++
+                    if (result.targetPackage == MinecraftImporter.PACKAGE_PREVIEW) {
+                        toast("Apertura in Minecraft Preview…")
+                    }
+                    if (importQueue.isNotEmpty()) {
+                        toast("Pack $queueSent/$queueTotal inviato • torna qui per il successivo", long = true)
+                    }
+                    try {
+                        importLauncher.launch(result.intent)
+                    } catch (_: Exception) {
+                        toast("Minecraft non installato", long = true)
+                        importQueue.clear()
+                    }
+                }
+                MinecraftImporter.PrepareResult.MinecraftNotFound -> {
+                    toast("Minecraft non installato (né versione normale né Preview)", long = true)
+                    importQueue.clear()
+                }
+                MinecraftImporter.PrepareResult.ReadError -> {
+                    toast("Impossibile leggere ${a.name}")
+                    importNextInQueue()
+                }
+                is MinecraftImporter.PrepareResult.Error -> {
+                    toast("Errore: ${result.message}", long = true)
+                    importNextInQueue()
+                }
+            }
+        }
     }
 
     private fun refresh() {
-        val uris = prefs.getStringSet("uris", emptySet()) ?: emptySet()
-        val found = mutableListOf<Addon>()
-        for (u in uris) {
-            DocumentFile.fromTreeUri(this, Uri.parse(u))?.let { collect(it, 0, found) }
-        }
-        found.sortByDescending { it.date }
+        scanJob?.cancel()
+        scanJob = lifecycleScope.launch {
+            // Scansione SAF su thread IO: niente più lag sul main thread
+            val marked = withContext(Dispatchers.IO) {
+                val uris = prefs.getStringSet("uris", emptySet()) ?: emptySet()
+                val found = mutableListOf<Addon>()
+                for (u in uris) {
+                    val tree = DocumentFile.fromTreeUri(this@MainActivity, Uri.parse(u)) ?: continue
+                    collect(tree, 0, found)
+                }
+                found.sortByDescending { it.date }
 
-        val firstScan = !prefs.getBoolean("scanned_once", false)
-        val prevKnown = prefs.getStringSet("known", emptySet()) ?: emptySet()
-        val newKnown = prevKnown.toMutableSet()
-        val marked = found.map {
-            val key = "${it.name}|${it.size}|${it.date}"
-            val isNew = !firstScan && !prevKnown.contains(key)
-            newKnown.add(key)
-            it.copy(isNew = isNew)
-        }
-        prefs.edit()
-            .putStringSet("known", newKnown)
-            .putBoolean("scanned_once", true)
-            .apply()
+                val firstScan = !prefs.getBoolean("scanned_once", false)
+                val prevKnown = prefs.getStringSet("known", emptySet()) ?: emptySet()
+                val newKnown = prevKnown.toMutableSet()
+                val result = found.map {
+                    val key = "${it.name}|${it.size}|${it.date}"
+                    val isNew = !firstScan && !prevKnown.contains(key)
+                    newKnown.add(key)
+                    it.copy(isNew = isNew)
+                }
+                prefs.edit()
+                    .putStringSet("known", newKnown)
+                    .putBoolean("scanned_once", true)
+                    .apply()
+                result
+            }
+            adapter.update(marked)
+            emptyView.visibility = if (marked.isEmpty()) View.VISIBLE else View.GONE
 
-        adapter.update(marked)
-        emptyView.visibility = if (marked.isEmpty()) View.VISIBLE else View.GONE
-        enrich(marked)
+            // Arricchimento in parallelo (max 4 stream contemporanei), con cache
+            val enriched = withContext(ioPool) {
+                marked.map { a ->
+                    async {
+                        val key = "${a.name}|${a.size}|${a.date}"
+                        val info = infoCache[key] ?: try {
+                            PackInfoReader.read(this@MainActivity, a.uri)
+                                .also { infoCache[key] = it }
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (info == null) a else a.copy(
+                            packName = info.name,
+                            version = info.version,
+                            kind = info.kind,
+                            iconPath = info.iconPath
+                        )
+                    }
+                }.awaitAll()
+            }
+            adapter.update(enriched)
+        }
     }
 
     private fun collect(dir: DocumentFile, depth: Int, out: MutableList<Addon>) {
@@ -160,118 +292,13 @@ class MainActivity : AppCompatActivity() {
                 collect(f, depth + 1, out)
             } else {
                 val n = f.name ?: continue
-                if (n.endsWith(".mcaddon", true) || n.endsWith(".mcpack", true)) {
+                if (n.endsWith(".mcaddon", true) ||
+                    n.endsWith(".mcpack", true) ||
+                    n.endsWith(".mcworld", true)
+                ) {
                     out.add(Addon(n, f.uri, f.length(), f.lastModified()))
                 }
             }
-        }
-    }
-
-    private fun enrich(list: List<Addon>) {
-        executor.execute {
-            val out = list.map { a ->
-                try {
-                    val info = readPackInfo(a.uri)
-                    a.copy(
-                        packName = info.name,
-                        version = info.version,
-                        kind = info.kind,
-                        iconPath = info.iconPath
-                    )
-                } catch (_: Exception) {
-                    a
-                }
-            }
-            runOnUiThread { adapter.update(out) }
-        }
-    }
-
-    private data class PackInfo(
-        val name: String?, val version: String?,
-        val kind: String?, val iconPath: String?
-    )
-
-    private fun readPackInfo(uri: Uri): PackInfo {
-        var manifestBytes: ByteArray? = null
-        var manifestPrefix = ""
-        val icons = HashMap<String, ByteArray>()
-
-        contentResolver.openInputStream(uri)?.use { raw ->
-            ZipInputStream(raw).use { zis ->
-                var e = zis.nextEntry
-                while (e != null) {
-                    val n = e.name
-                    when {
-                        n.endsWith("manifest.json", true) && manifestBytes == null -> {
-                            manifestBytes = zis.readBytes()
-                            manifestPrefix = n.substringBeforeLast("manifest.json")
-                                .trim('/')
-                        }
-                        n.endsWith("pack_icon.png", true) -> {
-                            val p = n.substringBeforeLast("pack_icon.png").trim('/')
-                            icons[p] = zis.readBytes()
-                        }
-                    }
-                    zis.closeEntry()
-                    e = zis.nextEntry
-                }
-            }
-        } ?: return PackInfo(null, null, null, null)
-
-        val m = manifestBytes ?: return PackInfo(null, null, null, null)
-        val json = JSONObject(String(m, Charsets.UTF_8))
-        val header = json.optJSONObject("header")
-
-        val name = header?.optString("name")?.takeIf { it.isNotBlank() }
-        val version = header?.optJSONArray("version")?.let { arr ->
-            (0 until arr.length()).joinToString(".") { arr.get(it).toString() }
-        }
-        val kinds = mutableSetOf<String>()
-        json.optJSONArray("modules")?.let { mods ->
-            for (i in 0 until mods.length()) {
-                when (mods.getJSONObject(i).optString("type")) {
-                    "data" -> kinds.add("BP")
-                    "resources" -> kinds.add("RP")
-                }
-            }
-        }
-
-        val iconBytes = icons[manifestPrefix] ?: icons[""] ?: icons.values.firstOrNull()
-        var iconPath: String? = null
-        if (iconBytes != null) {
-            val f = File(cacheDir, "icon_${uri.toString().hashCode()}.png")
-            f.writeBytes(iconBytes)
-            iconPath = f.absolutePath
-        }
-
-        return PackInfo(name, version, kinds.sorted().joinToString("+").ifBlank { null }, iconPath)
-    }
-
-    private fun importToMinecraft(source: Uri) {
-        try {
-            val local = File(cacheDir, "import.mcaddon")
-            contentResolver.openInputStream(source)?.use { input ->
-                local.outputStream().use { input.copyTo(it) }
-            } ?: run {
-                Toast.makeText(this, "Impossibile leggere il file", Toast.LENGTH_LONG).show()
-                return
-            }
-
-            val contentUri = FileProvider.getUriForFile(
-                this, "$packageName.fileprovider", local
-            )
-
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, "application/octet-stream")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                setPackage("com.mojang.minecraftpe")
-            }
-
-            startActivity(intent)
-        } catch (e: ActivityNotFoundException) {
-            Toast.makeText(this, "Minecraft non installato", Toast.LENGTH_LONG).show()
-        } catch (e: Exception) {
-            Toast.makeText(this, "Errore: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -280,15 +307,22 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Eliminare ${a.packName ?: a.name}?")
             .setMessage("Il file verrà rimosso dalla memoria.")
             .setPositiveButton("Elimina") { _, _ ->
-                val ok = DocumentFile.fromSingleUri(this, a.uri)?.delete() ?: false
+                val ok = try {
+                    DocumentFile.fromSingleUri(this, a.uri)?.delete() ?: false
+                } catch (_: Exception) {
+                    false
+                }
                 if (ok) {
-                    Toast.makeText(this, "Eliminato", Toast.LENGTH_SHORT).show()
+                    toast("Eliminato")
                     refresh()
                 } else {
-                    Toast.makeText(this, "Eliminazione non riuscita", Toast.LENGTH_LONG).show()
+                    toast("Eliminazione non riuscita", long = true)
                 }
             }
             .setNegativeButton("Annulla", null)
             .show()
     }
+
+    private fun toast(msg: String, long: Boolean = false) =
+        Toast.makeText(this, msg, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
 }
