@@ -13,7 +13,8 @@ object PackInfoReader {
         val name: String?,
         val version: String?,
         val kind: String?,
-        val iconPath: String?
+        val iconPath: String?,
+        val manifests: List<Manifest> = emptyList()
     )
 
     data class Manifest(
@@ -21,7 +22,8 @@ object PackInfoReader {
         val name: String?,
         val uuid: String?,
         val version: String?,
-        val kinds: Set<String>
+        val kinds: Set<String>,
+        val description: String? = null
     )
 
     fun readManifests(context: Context, uri: Uri): List<Manifest> =
@@ -51,7 +53,8 @@ object PackInfoReader {
             if (!f.exists() || f.length() != iconBytes.size.toLong()) f.writeBytes(iconBytes)
             iconPath = f.absolutePath
         }
-        return PackInfo(name, version, kind, iconPath)
+
+        return PackInfo(name, version, kind, iconPath, manifests)
     }
 
     private fun scan(
@@ -95,6 +98,7 @@ object PackInfoReader {
         val header = json.optJSONObject("header")
         val name = header?.optString("name")?.takeIf { it.isNotBlank() }
         val uuid = header?.optString("uuid")?.takeIf { it.isNotBlank() }
+        val description = header?.optString("description")?.takeIf { it.isNotBlank() }
         val version = header?.optJSONArray("version")?.let { arr ->
             (0 until arr.length()).joinToString(".") { arr.opt(it)?.toString() ?: "0" }
         }
@@ -108,7 +112,7 @@ object PackInfoReader {
                 }
             }
         }
-        Manifest(prefix, name, uuid, version, kinds)
+        Manifest(prefix, name, uuid, version, kinds, description)
     } catch (_: Exception) {
         null
     }
