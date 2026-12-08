@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <group
+        android:id="@+id/groupSort"
+        android:checkableBehavior="single">
+        <item
+            android:id="@+id/sortDate"
+            android:checked="true"
+            android:title="Ordina per data" />
+        <item
+            android:id="@+id/sortName"
+            android:title="Ordina per nome" />
+        <item
+            android:id="@+id/sortSize"
+            android:title="Ordina per dimensione" />
+    </group>
+    <item
+        android:id="@+id/actionMcFolder"
+        android:title="Cartella di Minecraft…" />
+</menu>
