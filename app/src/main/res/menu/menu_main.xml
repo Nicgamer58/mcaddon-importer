@@ -14,7 +14,17 @@
             android:id="@+id/sortSize"
             android:title="Ordina per dimensione" />
     </group>
+
+    <item
+        android:id="@+id/actionManageFolders"
+        android:title="Gestisci cartelle scansionate…" />
+
     <item
         android:id="@+id/actionMcFolder"
         android:title="Cartella di Minecraft…" />
+
+    <item
+        android:id="@+id/actionRemoveMcFolder"
+        android:title="Rimuovi cartella di Minecraft"
+        android:visible="false" />
 </menu>
