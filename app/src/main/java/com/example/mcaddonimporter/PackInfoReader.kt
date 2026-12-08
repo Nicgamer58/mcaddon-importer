@@ -16,46 +16,21 @@ object PackInfoReader {
         val iconPath: String?
     )
 
-    private data class ManifestData(
+    data class Manifest(
         val prefix: String,
         val name: String?,
+        val uuid: String?,
         val version: String?,
         val kinds: Set<String>
     )
 
+    fun readManifests(context: Context, uri: Uri): List<Manifest> =
+        scan(context, uri, false).first
+
     fun read(context: Context, uri: Uri): PackInfo {
-        val manifests = mutableListOf<ManifestData>()
-        val icons = HashMap<String, ByteArray>()
-
-        context.contentResolver.openInputStream(uri)?.use { raw ->
-            ZipInputStream(raw.buffered()).use { zis ->
-                var e = zis.nextEntry
-                while (e != null) {
-                    if (!e.isDirectory) {
-                        val n = e.name.replace('\\', '/')
-                        when {
-                            n.endsWith("manifest.json", true) -> {
-                                val prefix = n.dropLast("manifest.json".length).trim('/')
-                                parseManifest(zis.readCapped(1024 * 1024), prefix)
-                                    ?.let { manifests.add(it) }
-                            }
-                            n.endsWith("pack_icon.png", true) -> {
-                                val prefix = n.dropLast("pack_icon.png".length).trim('/')
-                                if (!icons.containsKey(prefix)) {
-                                    icons[prefix] = zis.readCapped(4 * 1024 * 1024)
-                                }
-                            }
-                        }
-                    }
-                    zis.closeEntry()
-                    e = zis.nextEntry
-                }
-            }
-        } ?: return PackInfo(null, null, null, null)
-
+        val (manifests, icons) = scan(context, uri, true)
         if (manifests.isEmpty()) return PackInfo(null, null, null, null)
 
-        // Un .mcaddon può contenere più pack: nome del primo + contatore
         val baseName = manifests.firstNotNullOfOrNull { it.name }
         val name = when {
             baseName == null -> null
@@ -76,15 +51,50 @@ object PackInfoReader {
             if (!f.exists() || f.length() != iconBytes.size.toLong()) f.writeBytes(iconBytes)
             iconPath = f.absolutePath
         }
-
         return PackInfo(name, version, kind, iconPath)
     }
 
-    private fun parseManifest(bytes: ByteArray, prefix: String): ManifestData? = try {
-        // removePrefix gestisce il BOM UTF-8 che alcuni creator lasciano nei manifest
+    private fun scan(
+        context: Context,
+        uri: Uri,
+        wantIcons: Boolean
+    ): Pair<List<Manifest>, Map<String, ByteArray>> {
+        val manifests = mutableListOf<Manifest>()
+        val icons = HashMap<String, ByteArray>()
+
+        context.contentResolver.openInputStream(uri)?.use { raw ->
+            ZipInputStream(raw.buffered()).use { zis ->
+                var e = zis.nextEntry
+                while (e != null) {
+                    if (!e.isDirectory) {
+                        val n = e.name.replace('\\', '/')
+                        when {
+                            n.endsWith("manifest.json", true) -> {
+                                val prefix = n.dropLast("manifest.json".length).trim('/')
+                                parseManifest(zis.readCapped(1024 * 1024), prefix)
+                                    ?.let { manifests.add(it) }
+                            }
+                            wantIcons && n.endsWith("pack_icon.png", true) -> {
+                                val prefix = n.dropLast("pack_icon.png".length).trim('/')
+                                if (!icons.containsKey(prefix)) {
+                                    icons[prefix] = zis.readCapped(4 * 1024 * 1024)
+                                }
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                    e = zis.nextEntry
+                }
+            }
+        }
+        return manifests to icons
+    }
+
+    private fun parseManifest(bytes: ByteArray, prefix: String): Manifest? = try {
         val json = JSONObject(String(bytes, Charsets.UTF_8).removePrefix("\uFEFF"))
         val header = json.optJSONObject("header")
         val name = header?.optString("name")?.takeIf { it.isNotBlank() }
+        val uuid = header?.optString("uuid")?.takeIf { it.isNotBlank() }
         val version = header?.optJSONArray("version")?.let { arr ->
             (0 until arr.length()).joinToString(".") { arr.opt(it)?.toString() ?: "0" }
         }
@@ -94,15 +104,15 @@ object PackInfoReader {
                 when (mods.optJSONObject(i)?.optString("type")) {
                     "data", "script" -> kinds.add("BP")
                     "resources", "client_data" -> kinds.add("RP")
+                    "skin_pack" -> kinds.add("SKIN")
                 }
             }
         }
-        ManifestData(prefix, name, version, kinds)
+        Manifest(prefix, name, uuid, version, kinds)
     } catch (_: Exception) {
         null
     }
 
-    // Legge al massimo maxBytes: protezione da entry ZIP enormi/malevole
     private fun ZipInputStream.readCapped(maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
