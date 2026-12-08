@@ -547,6 +547,10 @@ class MainActivity : AppCompatActivity() {
                     refresh()
                     true
                 }
+                R.id.actionWorlds -> {
+                    startActivity(Intent(this, WorldsActivity::class.java))
+                    true
+                }
                 R.id.actionManageFolders -> {
                     showManageFoldersDialog()
                     true
