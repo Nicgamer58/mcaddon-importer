@@ -16,6 +16,10 @@
     </group>
 
     <item
+        android:id="@+id/actionWorlds"
+        android:title="Mondi e pack attivi…" />
+
+    <item
         android:id="@+id/actionManageFolders"
         android:title="Gestisci cartelle scansionate…" />
 
