@@ -31,4 +31,8 @@
         android:id="@+id/actionRemoveMcFolder"
         android:title="Rimuovi cartella di Minecraft"
         android:visible="false" />
+
+    <item
+        android:id="@+id/actionCheckUpdate"
+        android:title="Controlla aggiornamenti" />
 </menu>
