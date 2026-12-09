@@ -1,0 +1,24 @@
+# Gradle / build
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Firma: MAI committare
+*.keystore
+*.jks
+keystore.properties
+
+# Sistema
+.DS_Store
+Thumbs.db
