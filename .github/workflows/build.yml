@@ -2,6 +2,7 @@ name: Build APK
 on:
   push:
     branches: [ main ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -17,9 +18,25 @@ jobs:
         with:
           gradle-version: 8.7
           cache-provider: basic
-      - name: Build
-        run: gradle assembleDebug
+
+      - name: Build debug + release (R8, non firmata)
+        run: gradle assembleDebug assembleRelease
+
+      - name: Lint (report risorse inutilizzate)
+        run: gradle :app:lintDebug
+
+      - name: Script risorse orfane
+        run: sh scripts/find-unused.sh > unused-report.txt || true
+
       - uses: actions/upload-artifact@v7
         with:
           name: app-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: code-quality-reports
+          path: |
+            app/build/reports/lint-results-debug.html
+            unused-report.txt
