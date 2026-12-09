@@ -20,7 +20,7 @@
             android:layout_height="48dp"
             android:layout_marginEnd="12dp"
             android:background="@drawable/bg_icon_placeholder"
-            android:scaleType="centerCrop"
+            android:scaleType="centerInside"
             app:shapeAppearanceOverlay="@style/ShapeAppearanceOverlay.App.RoundedIcon" />
 
         <LinearLayout
