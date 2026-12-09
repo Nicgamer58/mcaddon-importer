@@ -98,28 +98,6 @@ object MojangWorlds {
                 writeRefs(context, dir, "world_resource_packs.json", rp)
     }
 
-    fun activatePacks(
-        context: Context,
-        mojangUri: Uri,
-        worldFolder: String,
-        packs: List<InstalledPack>
-    ): Boolean {
-        val dir = findWorldDir(context, mojangUri, worldFolder) ?: return false
-        val active = readActive(context, dir)
-        val bp = active.bp.toMutableList()
-        val rp = active.rp.toMutableList()
-
-        for (p in packs) {
-            val ref = p.toRef()
-            val list = if (p.kind == PackKind.BP) bp else rp
-            val idx = list.indexOfFirst { it.uuid == p.uuid }
-            if (idx >= 0) list[idx] = ref else list.add(ref)
-        }
-
-        return writeRefs(context, dir, "world_behavior_packs.json", bp) &&
-                writeRefs(context, dir, "world_resource_packs.json", rp)
-    }
-
     private fun findWorldDir(context: Context, mojangUri: Uri, worldFolder: String): DocumentFile? {
         val root = DocumentFile.fromTreeUri(context, mojangUri) ?: return null
         val worlds = root.findFile("minecraftWorlds") ?: return null
