@@ -189,7 +189,9 @@ class MainActivity : AppCompatActivity() {
                 if (it.lastModified() < cutoff) it.delete()
             }
         }
+
         handleIncomingIntent(intent)
+        UpdatePrompt.check(this, prefs, manual = false)
     }
 
     override fun onResume() {
@@ -561,6 +563,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 R.id.actionRemoveMcFolder -> {
                     removeMcFolder()
+                    true
+                }
+                R.id.actionCheckUpdate -> {
+                    UpdatePrompt.check(this, prefs, manual = true)
                     true
                 }
                 else -> false
